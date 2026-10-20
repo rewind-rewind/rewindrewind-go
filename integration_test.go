@@ -116,3 +116,22 @@ func TestNilDefaultClientSafe(t *testing.T) {
 	}
 	rr.CaptureEvent("e", nil) // must not panic
 }
+
+func TestIdentify(t *testing.T) {
+	var got map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/identify" || r.Header.Get("Authorization") != "Bearer rrpub_test" {
+			t.Errorf("wrong identify request")
+		}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	client := rr.New(rr.Config{Key: "rrpub_test", Endpoint: srv.URL, Environment: "test"})
+	if !client.Identify(rr.IdentifyInput{Email: "a@example.com", IdentityID: "u1", OrgID: "org1"}) {
+		t.Fatal("identify failed")
+	}
+	if got["identityId"] != "u1" || got["email"] != "a@example.com" || got["orgId"] != "org1" {
+		t.Fatalf("incorrect identify body: %v", got)
+	}
+}

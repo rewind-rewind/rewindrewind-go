@@ -85,8 +85,8 @@ func (c *Client) CaptureExceptionContext(ctx context.Context, err error, opts ..
 		},
 		Request:  scrubAnyMap(o.request),
 		Identity: o.identity,
-		Tags:    scrubStringMap(c.mergeTags(o.tags)),
-		Extra:   scrubAnyMap(o.extra),
+		Tags:     scrubStringMap(c.mergeTags(o.tags)),
+		Extra:    scrubAnyMap(o.extra),
 	}
 
 	var result struct {
@@ -231,4 +231,28 @@ func CaptureEvent(eventType string, props map[string]any) {
 // CaptureEventContext records an event using the default client, bounded by ctx.
 func CaptureEventContext(ctx context.Context, eventType string, props map[string]any) {
 	Default().CaptureEventContext(ctx, eventType, props)
+}
+
+// IdentifyInput links an existing CRM contact; it does not create telemetry.
+type IdentifyInput struct {
+	Email      string `json:"email"`
+	IdentityID string `json:"identityId"`
+	OrgID      string `json:"orgId,omitempty"`
+}
+
+// Identify links a CRM lead. Identity on captures remains per-request so one
+// customer's request cannot change another customer's capture identity.
+func (c *Client) Identify(input IdentifyInput) bool {
+	return c.IdentifyContext(context.Background(), input)
+}
+
+func (c *Client) IdentifyContext(ctx context.Context, input IdentifyInput) bool {
+	if !c.active() {
+		return false
+	}
+	if err := c.post(ctx, "/v1/identify", input, nil); err != nil {
+		c.reportError(err)
+		return false
+	}
+	return true
 }
