@@ -44,6 +44,10 @@ const defaultTimeout = 2 * time.Second
 // platform is the value reported in the "platform" field of every payload.
 const platform = "go"
 
+const defaultMaxRetries = 2
+const defaultRetryBackoff = 250 * time.Millisecond
+const maxRetryBackoff = 2 * time.Second
+
 // maxEnvironmentLen mirrors the server-side limit (≤64 chars).
 const maxEnvironmentLen = 64
 
@@ -73,6 +77,16 @@ type Config struct {
 	// Timeout bounds each capture request. Defaults to 2s when zero.
 	Timeout time.Duration
 
+	// MaxRetries is how many extra attempts follow a transport error, 429 or
+	// 5xx. nil means 2. Each capture carries an event_id, so the server stores
+	// a retried capture once.
+	MaxRetries *int
+
+	// RetryBackoff is the first wait between attempts; it doubles per attempt
+	// with jitter, capped at 2s. A Retry-After header wins up to the same cap.
+	// Defaults to 250ms when zero.
+	RetryBackoff time.Duration
+
 	// Enabled, when set to a non-nil false, disables all capture (calls become
 	// no-ops). A nil pointer means enabled. Use Disabled() for a false pointer.
 	Enabled *bool
@@ -101,6 +115,8 @@ type Client struct {
 	enabled     bool
 	httpClient  *http.Client
 	onError     func(error)
+	maxRetries  int
+	backoff     time.Duration
 }
 
 // New builds a Client from cfg, resolving the endpoint and timeout defaults.
@@ -143,6 +159,15 @@ func New(cfg Config) *Client {
 		}
 	}
 
+	maxRetries := defaultMaxRetries
+	if cfg.MaxRetries != nil && *cfg.MaxRetries >= 0 {
+		maxRetries = *cfg.MaxRetries
+	}
+	backoff := cfg.RetryBackoff
+	if backoff <= 0 {
+		backoff = defaultRetryBackoff
+	}
+
 	return &Client{
 		key:         strings.TrimSpace(cfg.Key),
 		endpoint:    endpoint,
@@ -152,6 +177,8 @@ func New(cfg Config) *Client {
 		enabled:     enabled,
 		httpClient:  httpClient,
 		onError:     cfg.OnError,
+		maxRetries:  maxRetries,
+		backoff:     backoff,
 	}
 }
 

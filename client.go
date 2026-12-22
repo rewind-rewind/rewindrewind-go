@@ -3,16 +3,21 @@ package rewindrewind
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"reflect"
+	"strconv"
 	"time"
 )
 
 // exceptionPayload is the wire shape POSTed to /v1/exceptions.
 type exceptionPayload struct {
+	EventID     string            `json:"event_id"`
 	Timestamp   int64             `json:"timestamp,omitempty"`
 	Environment string            `json:"environment"`
 	Release     string            `json:"release,omitempty"`
@@ -35,6 +40,7 @@ type exceptionDetail struct {
 
 // eventPayload is the wire shape POSTed to /v1/events.
 type eventPayload struct {
+	EventID     string         `json:"event_id"`
 	Type        string         `json:"type"`
 	Environment string         `json:"environment"`
 	Release     string         `json:"release,omitempty"`
@@ -44,9 +50,8 @@ type eventPayload struct {
 	Properties  map[string]any `json:"properties,omitempty"`
 }
 
-// CaptureException reports err to RewindRewind and returns its event ID (the
-// server-assigned identifier), or an empty string when the client is disabled
-// or the send fails. It never returns an error and never panics the caller;
+// CaptureException reports err to RewindRewind and returns its event ID, or an
+// empty string when the client is disabled or the send fails. It never returns an error and never panics the caller;
 // non-fatal failures are routed to Config.OnError.
 //
 // The stack trace is captured at the call site via runtime.Callers, so call
@@ -70,6 +75,7 @@ func (c *Client) CaptureExceptionContext(ctx context.Context, err error, opts ..
 	}
 
 	payload := exceptionPayload{
+		EventID:     newEventID(),
 		Timestamp:   time.Now().UnixMilli(),
 		Environment: c.environment,
 		Release:     c.release,
@@ -90,14 +96,15 @@ func (c *Client) CaptureExceptionContext(ctx context.Context, err error, opts ..
 	}
 
 	var result struct {
-		EventID string `json:"eventId"`
-		ID      string `json:"id"`
+		EventID     string `json:"event_id"`
+		LegacyID    string `json:"eventId"`
+		LegacyRawID string `json:"id"`
 	}
 	if err := c.post(ctx, "/v1/exceptions", payload, &result); err != nil {
 		c.reportError(err)
 		return ""
 	}
-	return firstNonEmpty(result.EventID, result.ID)
+	return firstNonEmpty(result.EventID, result.LegacyID, result.LegacyRawID, payload.EventID)
 }
 
 // CaptureEvent records a product/analytics event. eventType is required.
@@ -112,6 +119,7 @@ func (c *Client) CaptureEventContext(ctx context.Context, eventType string, prop
 		return
 	}
 	payload := eventPayload{
+		EventID:     newEventID(),
 		Type:        eventType,
 		Environment: c.environment,
 		Release:     c.release,
@@ -156,17 +164,42 @@ func (c *Client) mergeProperties(props map[string]any) map[string]any {
 }
 
 // post encodes body as JSON and POSTs it to path. Any 2xx is success. When out
-// is non-nil and the response has a JSON body, it is decoded into out. Errors
-// are returned for the caller (capture methods) to route to OnError.
+// is non-nil and the response has a JSON body, it is decoded into out. A
+// transport error, 429 or 5xx is retried with the same body up to
+// c.maxRetries times. Errors are returned for the caller (capture methods) to
+// route to OnError.
 func (c *Client) post(ctx context.Context, path string, body any, out any) error {
 	buf, err := json.Marshal(body)
 	if err != nil {
 		return fmt.Errorf("rewindrewind: encode %s: %w", path, err)
 	}
 
+	for attempt := 0; ; attempt++ {
+		retryAfter, err := c.postOnce(ctx, path, buf, out)
+		var transient *transientError
+		if err == nil || !errors.As(err, &transient) || attempt >= c.maxRetries || ctx.Err() != nil {
+			return err
+		}
+		timer := time.NewTimer(c.retryDelay(attempt, retryAfter))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
+}
+
+// transientError marks a failure worth retrying: no response, 429 or 5xx.
+type transientError struct{ err error }
+
+func (e *transientError) Error() string { return e.err.Error() }
+func (e *transientError) Unwrap() error { return e.err }
+
+func (c *Client) postOnce(ctx context.Context, path string, buf []byte, out any) (time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+path, bytes.NewReader(buf))
 	if err != nil {
-		return fmt.Errorf("rewindrewind: build request %s: %w", path, err)
+		return 0, fmt.Errorf("rewindrewind: build request %s: %w", path, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	req.Header.Set("Content-Type", "application/json")
@@ -174,7 +207,7 @@ func (c *Client) post(ctx context.Context, path string, body any, out any) error
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("rewindrewind: send %s: %w", path, err)
+		return 0, &transientError{fmt.Errorf("rewindrewind: send %s: %w", path, err)}
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, resp.Body)
@@ -183,14 +216,47 @@ func (c *Client) post(ctx context.Context, path string, body any, out any) error
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("rewindrewind: %s returned %d: %s", path, resp.StatusCode, bytes.TrimSpace(snippet))
+		err := fmt.Errorf("rewindrewind: %s returned %d: %s", path, resp.StatusCode, bytes.TrimSpace(snippet))
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			return retryAfter(resp), &transientError{err}
+		}
+		return 0, err
 	}
 
 	if out != nil {
 		// Best-effort decode; a missing/empty body is not an error.
 		_ = json.NewDecoder(resp.Body).Decode(out)
 	}
-	return nil
+	return 0, nil
+}
+
+// retryAfter reads a Retry-After header in seconds, or -1 when absent.
+func retryAfter(resp *http.Response) time.Duration {
+	seconds, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+	if err != nil || seconds < 0 {
+		return -1
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+func (c *Client) retryDelay(attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter >= 0 {
+		return min(retryAfter, maxRetryBackoff)
+	}
+	delay := c.backoff << attempt
+	if jitter, err := rand.Int(rand.Reader, big.NewInt(int64(c.backoff))); err == nil {
+		delay += time.Duration(jitter.Int64())
+	}
+	return min(delay, maxRetryBackoff)
+}
+
+// newEventID returns a random UUIDv4 the server uses to store a capture once.
+func newEventID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // errorType derives a stable type name for err. It prefers a concrete struct's

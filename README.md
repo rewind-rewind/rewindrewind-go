@@ -51,11 +51,16 @@ client := rewindrewind.New(rewindrewind.Config{
 	Environment: "production",          // required: ≤64 chars
 	Release:     "v1.2.3",              // optional
 	Tags:        map[string]string{"service": "checkout"}, // merged into every payload
-	Timeout:     2 * time.Second,       // optional, default 2s
+	Timeout:     2 * time.Second,       // optional, per attempt, default 2s
+	MaxRetries:  nil,                   // optional *int, default 2 extra attempts after a transport error, 429 or 5xx
+	RetryBackoff: 250 * time.Millisecond, // optional, doubles per attempt with jitter, capped at 2s
 	Enabled:     rewindrewind.Bool(true),
 	OnError:     func(err error) { log.Println("rewindrewind:", err) }, // optional debug hook
 })
 ```
+
+Every exception and event carries a random `event_id`, so a retried capture is
+stored once.
 
 `New` returns a `*Client` you can pass around; `Init` additionally installs a
 package-level default used by the top-level `CaptureException` / `CaptureEvent` /
